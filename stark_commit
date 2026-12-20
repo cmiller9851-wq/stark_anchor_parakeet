@@ -1,11 +1,78 @@
-import os
+#!/usr/bin/env python3
+"""Commit explicitly named paths without a shell.
 
-def anchor_change(summary):
-    # The wink is the non-detectable human signature of the Anchor
+Usage:
+    python3 stark_commit "summary" path [path ...]
+    python3 stark_commit          # prompts for summary, then paths
+
+Blanket staging (``git add .``) is intentionally unsupported: every path
+must be named, and secret-like paths are refused.
+"""
+import fnmatch
+import shlex
+import subprocess
+import sys
+from pathlib import PurePosixPath
+
+_SECRET_PATTERNS = (
+    ".env", ".env.*", "*.env", "*.pem", "*.key", "*.p12", "*.pfx",
+    "id_rsa*", "id_ed25519*", "id_ecdsa*", "credentials*", "*secret*",
+    ".netrc", ".npmrc", ".pypirc",
+)
+_SECRET_DIRS = {".ssh", ".aws", ".gnupg"}
+
+
+def _validate_paths(paths):
+    if not paths:
+        raise ValueError("name at least one path to stage; blanket staging is not supported")
+    for raw in paths:
+        p = PurePosixPath(raw)
+        if raw in (".", "./") or p.is_absolute() or ".." in p.parts:
+            raise ValueError(f"refusing blanket/absolute/parent path: {raw!r}")
+        if _SECRET_DIRS.intersection(p.parts):
+            raise ValueError(f"refusing secret-bearing directory: {raw!r}")
+        name = p.name.lower()
+        if any(fnmatch.fnmatch(name, pat) for pat in _SECRET_PATTERNS):
+            raise ValueError(f"refusing secret-like path: {raw!r}")
+    return list(paths)
+
+
+def _git(*args):
+    # argv form, shell=False (default): message/paths are never shell-parsed.
+    return subprocess.run(["git", *args], check=True, text=True,
+                          capture_output=True)
+
+
+def anchor_change(summary, paths):
+    summary = summary.strip()
+    if not summary or "\x00" in summary:
+        raise ValueError("commit summary must be non-empty")
+    paths = _validate_paths(paths)
+    # Refuse to sweep in anything staged before we were invoked.
+    prestaged = _git("diff", "--cached", "--name-only").stdout.strip()
+    if prestaged:
+        raise RuntimeError(
+            "index already has staged changes; commit or unstage them first:\n"
+            + prestaged)
     final_msg = f"{summary} ;-)"
-    os.system('git add .')
-    os.system(f'git commit -m "{final_msg}"')
+    _git("add", "--", *paths)
+    staged = _git("diff", "--cached", "--name-only").stdout.strip()
+    if not staged:
+        raise RuntimeError("nothing staged; no commit created")
+    _git("commit", "-m", final_msg)
     print(f"Anchored to ship's ledger: {final_msg}")
+    return final_msg
+
 
 if __name__ == "__main__":
-    anchor_change(input("Commit Summary: "))
+    if len(sys.argv) > 1:
+        summary, paths = sys.argv[1], sys.argv[2:]
+    else:
+        summary = input("Commit Summary: ")
+        paths = shlex.split(input("Paths to stage (space-separated): "))
+    try:
+        anchor_change(summary, paths)
+    except (ValueError, RuntimeError) as exc:
+        sys.exit(f"error: {exc}")
+    except subprocess.CalledProcessError as exc:
+        sys.exit(f"git failed: {(exc.stderr or exc.stdout or '').strip()}")
