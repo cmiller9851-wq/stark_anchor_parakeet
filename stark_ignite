@@ -1,44 +1,81 @@
+#!/usr/bin/env python3
+"""Encrypt parakeet_engine.py into a vault payload file.
+
+Safety invariants (do not regress):
+- Reads the real source file: parakeet_engine.py (with .py).
+- NEVER deletes or modifies the source, and never rewrites
+  vault_bootloader.py in place. The payload goes to its own file.
+- Fails closed: missing contract id, missing source, or an existing
+  output (without --force) aborts with a nonzero exit and no writes.
+- Output is written atomically with 0600 permissions.
+"""
+
+import argparse
 import os
 import sys
-import base64
-import hashlib
-from Crypto.Cipher import AES
-from Crypto.Util.Padding import pad
+import tempfile
 
-def lock_vault():
-    # 1. Hardware Fingerprint + Contract Fusion
-    contract_id = os.getenv('MONETARY_CONTRACT_ID')
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from vault_crypto import VaultError, encrypt
+
+DEFAULT_SOURCE = "parakeet_engine.py"
+DEFAULT_OUTPUT = "vault_payload.b64"
+PROTECTED = {"parakeet_engine.py", "vault_bootloader.py", "vault_crypto.py",
+             "stark_ignite"}
+
+
+def lock_vault(source=DEFAULT_SOURCE, output=DEFAULT_OUTPUT, force=False):
+    contract_id = os.getenv("MONETARY_CONTRACT_ID")
     if not contract_id:
-        sys.exit("Error: No monetary contract found. Ignition aborted.")
-        
-    import platform
-    hw_id = f"{platform.machine()}{platform.node()}{sys.version}"
-    key = hashlib.sha256(contract_id.encode() + hw_id.encode()).digest()
-    
-    # 2. Encrypt the Engine
-    # Pulls the raw logic from your 'parakeet_engine' file
+        raise VaultError("MONETARY_CONTRACT_ID is not set; ignition aborted")
+    if os.path.basename(output) in PROTECTED:
+        raise VaultError(f"refusing to overwrite protected file: {output}")
+    if os.path.abspath(output) == os.path.abspath(source):
+        raise VaultError("output must differ from source")
+    if os.path.exists(output) and not force:
+        raise VaultError(f"{output} already exists; pass --force to replace it")
     try:
-        with open('parakeet_engine', 'rb') as f:
-            plaintext = f.read()
-    except FileNotFoundError:
-        sys.exit("Error: parakeet_engine source not found.")
+        with open(source, "rb") as handle:
+            plaintext = handle.read()
+    except FileNotFoundError as exc:
+        raise VaultError(f"source not found: {source}") from exc
+    if not plaintext.strip():
+        raise VaultError(f"source is empty: {source}")
 
-    cipher = AES.new(key, AES.MODE_CBC, b'anchor_iv_16byte')
-    ciphertext = base64.b64decode(base64.b64encode(cipher.encrypt(pad(plaintext, 16))))
-    
-    # 3. Inject into Bootloader
-    with open('vault_bootloader', 'r') as f:
-        boot_code = f.read()
-    
-    final_boot = boot_code.replace('vault_blob = "U2FsdGVkX1+..."', f'vault_blob = "{base64.b64encode(ciphertext).decode()}"')
-    
-    with open('vault_bootloader', 'w') as f:
-        f.write(final_boot)
-    
-    # 4. Lethal Cleanup
-    # Removes the plaintext engine so only the encrypted vault remains
-    os.remove('parakeet_engine')
-    print("System fused. Parakeet engine moved to RAM-only vault. ;-)")
+    payload = encrypt(contract_id, plaintext)
+
+    directory = os.path.dirname(os.path.abspath(output))
+    fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".vault_payload.")
+    try:
+        with os.fdopen(fd, "w", encoding="ascii") as handle:
+            handle.write(payload + "\n")
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, output)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    return output
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source", default=DEFAULT_SOURCE)
+    parser.add_argument("--output", default=DEFAULT_OUTPUT)
+    parser.add_argument("--force", action="store_true",
+                        help="replace an existing payload file")
+    args = parser.parse_args(argv)
+    try:
+        output = lock_vault(args.source, args.output, force=args.force)
+    except VaultError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    print(f"Vault payload written to {output}. Source {args.source} left intact. ;-)")
+    return 0
+
 
 if __name__ == "__main__":
-    lock_vault()
+    sys.exit(main())
