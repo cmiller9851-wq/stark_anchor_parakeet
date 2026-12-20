@@ -1,10 +1,38 @@
 name: Patriot Enforcement
-on: [push]
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
 jobs:
-  audit:
+  checks:
+    name: Validate manifests, run tests, and reject unsafe shell calls
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - name: Root Authority Check
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate manifests
+        run: python scripts/validate_manifests.py
+
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Reject os.system and shell=True
         run: |
-          echo "IDENTITY: 0x57f1887a8BF19b14fC0dF6Fd9B2acc9Af147eA85"
-          echo "STATE: PATRIOT_HYPER_BEAM_ACTIVE"
+          if grep -RInE --include='*.py' -e 'os\.system[[:space:]]*\(' -e 'shell[[:space:]]*=[[:space:]]*True' .; then
+            echo "::error::Forbidden os.system or shell=True found in Python code."
+            exit 1
+          fi
+          echo "No os.system or shell=True found."
